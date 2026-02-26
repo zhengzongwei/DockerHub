@@ -54,9 +54,73 @@ check_docker() {
 load_env() {
     if [ -f .env ]; then
         log_info "加载环境变量..."
-        set -a
-        source .env
-        set +a
+        # 使用 export 而非 source，避免 shell 特殊字符解析问题
+        # grep 匹配非注释行，export 设置环境变量
+        while IFS='=' read -r key value || [ -n "$key" ]; do
+            # 跳过空行和注释
+            [[ -z "$key" || "$key" =~ ^[[:space:]]*# ]] && continue
+            # 去除值首尾的引号（如果有）
+            value="${value%\"}"
+            value="${value%\'}"
+            value="${value#\"}"
+            value="${value#\'}"
+            # 导出变量
+            export "$key=$value"
+        done < <(grep -E '^[^#]+=.*$' .env)
+
+        # 手动展开变量引用（处理 ${BASE_PATH} 等）
+        local pass=0
+        local max_passes=10
+        while [ $pass -lt $max_passes ]; do
+            local changed=0
+            # 处理 DATA_BASE_PATH, CONF_BASE_PATH
+            if [ "${DATA_BASE_PATH:-}" = '${BASE_PATH}/data' ]; then
+                export DATA_BASE_PATH="${BASE_PATH}/data"
+                changed=1
+            fi
+            if [ "${CONF_BASE_PATH:-}" = '${BASE_PATH}/conf' ]; then
+                export CONF_BASE_PATH="${BASE_PATH}/conf"
+                changed=1
+            fi
+            if [ "${MARIADB_DATA_PATH:-}" = '${DATA_BASE_PATH}/mariadb' ]; then
+                export MARIADB_DATA_PATH="${DATA_BASE_PATH}/mariadb"
+                changed=1
+            fi
+            if [ "${MARIADB_CONF_PATH:-}" = '${CONF_BASE_PATH}/mariadb' ]; then
+                export MARIADB_CONF_PATH="${CONF_BASE_PATH}/mariadb"
+                changed=1
+            fi
+            if [ "${GITEA_DATA_PATH:-}" = '${DATA_BASE_PATH}/gitea' ]; then
+                export GITEA_DATA_PATH="${DATA_BASE_PATH}/gitea"
+                changed=1
+            fi
+            if [ "${GITEA_CONF_PATH:-}" = '${CONF_BASE_PATH}/gitea' ]; then
+                export GITEA_CONF_PATH="${CONF_BASE_PATH}/gitea"
+                changed=1
+            fi
+            if [ "${ACT_DATA_PATH:-}" = '${DATA_BASE_PATH}/act_runner' ]; then
+                export ACT_DATA_PATH="${DATA_BASE_PATH}/act_runner"
+                changed=1
+            fi
+            if [ "${ACT_CONF_PATH:-}" = '${CONF_BASE_PATH}/act_runner' ]; then
+                export ACT_CONF_PATH="${CONF_BASE_PATH}/act_runner"
+                changed=1
+            fi
+            if [ "${NGINX_DATA_PATH:-}" = '${DATA_BASE_PATH}/nginx' ]; then
+                export NGINX_DATA_PATH="${DATA_BASE_PATH}/nginx"
+                changed=1
+            fi
+            if [ "${NGINX_CONF_PATH:-}" = '${CONF_BASE_PATH}/nginx' ]; then
+                export NGINX_CONF_PATH="${CONF_BASE_PATH}/nginx"
+                changed=1
+            fi
+            if [ "${DEPLOY_LOG_PATH:-}" = '${BASE_PATH}/logs/deploy.log' ]; then
+                export DEPLOY_LOG_PATH="${BASE_PATH}/logs/deploy.log"
+                changed=1
+            fi
+            [ $changed -eq 0 ] && break
+            pass=$((pass + 1))
+        done
     else
         log_warning "未找到 .env 文件"
         exit 1
@@ -65,47 +129,58 @@ load_env() {
 
 # 初始化日志（需在 load_env 之后调用）
 init_logging() {
-    DEPLOY_LOG_PATH="${DEPLOY_LOG_PATH:-${BASE_PATH}/logs/deploy.log}"
+    # 从 .env 文件直接读取 BASE_PATH 和 DEPLOY_LOG_PATH
+    if [ -f .env ]; then
+        # 先读取 BASE_PATH
+        local base_path=$(grep "^BASE_PATH=" .env | cut -d= -f2- | tr -d '"'"'"'`' | tr -d $'\r')
+        BASE_PATH="${base_path:-/data/apps/cicd}"
+
+        # 再读取 DEPLOY_LOG_PATH（可能包含变量引用）
+        local log_path=$(grep "^DEPLOY_LOG_PATH=" .env | cut -d= -f2- | tr -d '"'"'"'`' | tr -d $'\r')
+        # 展开变量引用 ${BASE_PATH}
+        DEPLOY_LOG_PATH="${log_path/\$\{BASE_PATH\}/${BASE_PATH}}"
+        DEPLOY_LOG_PATH="${DEPLOY_LOG_PATH/\$BASE_PATH/${BASE_PATH}}"
+    fi
+
+    DEPLOY_LOG_PATH="${DEPLOY_LOG_PATH:-/data/apps/cicd/logs/deploy.log}"
+
     sudo mkdir -p "$(dirname "$DEPLOY_LOG_PATH")" 2>/dev/null || true
     sudo touch "$DEPLOY_LOG_PATH" 2>/dev/null || true
     sudo chown "$(id -u):$(id -g)" "$(dirname "$DEPLOY_LOG_PATH")" 2>/dev/null || true
     log_info "部署日志: $DEPLOY_LOG_PATH"
 }
 
-# 检查并修复 docker-compose.yaml（移除 BOM 并验证语法）
+# 检查并修复 docker-compose.yaml（移除 BOM 和 CRLF）
 ensure_compose_valid() {
     if [ ! -f "docker-compose.yaml" ]; then
         log_error "未找到 docker-compose.yaml 文件"
         exit 1
     fi
 
-    # 检测并移除 UTF-8 BOM（EF BB BF）
+    log_info "检查 docker-compose.yaml 格式..."
+
+    # 检测并移除 BOM（EF BB BF）
     if head -c 3 docker-compose.yaml | od -An -t x1 | tr -d ' \t\n' | grep -qi '^efbbbf'; then
         log_warning "检测到 UTF-8 BOM，正在移除..."
-        # tail -c +4 从第4字节开始，保留文件其余内容
-        if tail -c +4 docker-compose.yaml > docker-compose.yaml.nobom 2>/dev/null; then
-            mv docker-compose.yaml.nobom docker-compose.yaml
-            log_success "已移除 BOM"
-        else
-            log_error "移除 BOM 失败（tail 命令出错）"
-            exit 1
-        fi
+        tail -c +4 docker-compose.yaml > docker-compose.yaml.nobom && mv docker-compose.yaml.nobom docker-compose.yaml
+        log_success "已移除 BOM"
     fi
 
-    # 使用 docker-compose 验证语法
-    if ! docker-compose -f docker-compose.yaml config >/dev/null 2>&1; then
-        log_error "docker-compose.yaml 语法校验失败，打印诊断信息："
-        echo "---- 文件头 1-10 行 (不可见字符用 ^ 表示) ----"
-        sed -n '1,10p' docker-compose.yaml | cat -A
-        echo "---- 文件前 2 行十六进制 ----"
-        if command -v hexdump >/dev/null 2>&1; then
-            hexdump -C docker-compose.yaml | sed -n '1,2p'
-        else
-            od -An -t x1 -N 16 docker-compose.yaml | sed -n '1p'
-        fi
-        log_error "请修复 docker-compose.yaml 后重试"
+    # 检测 Windows CRLF
+    if grep -q $'\r' docker-compose.yaml; then
+        log_warning "检测到 CRLF（Windows 行结束），正在转换为 LF..."
+        sed -i 's/\r$//' docker-compose.yaml
+        log_success "已转换为 LF"
+    fi
+
+    # 检测制表符（YAML 要求空格缩进）
+    if grep -n $'\t' docker-compose.yaml >/dev/null 2>&1; then
+        log_error "检测到制表符 (tab)，请将缩进改为空格"
+        grep -n $'\t' docker-compose.yaml | sed -n '1,10p'
         exit 1
     fi
+
+    log_info "docker-compose.yaml 格式检查通过"
 }
 
 # 步骤1: 构建Gitea镜像
@@ -154,18 +229,18 @@ lint_compose() {
         exit 1
     fi
 
-    # 检测 BOM（EF BB BF）
+    # 检测并移除 BOM（EF BB BF）
     if head -c 3 docker-compose.yaml | od -An -t x1 | tr -d ' \t\n' | grep -qi '^efbbbf'; then
         log_warning "检测到 UTF-8 BOM，正在移除..."
         tail -c +4 docker-compose.yaml > docker-compose.yaml.nobom && mv docker-compose.yaml.nobom docker-compose.yaml
         log_success "已移除 BOM"
     fi
 
-    # 检测 Windows CRLF
+    # 检测并移除 CRLF（Windows 行结束）
     if grep -q $'\r' docker-compose.yaml; then
-        log_warning "检测到 CRLF（Windows 行结束），建议转换为 LF"
-        # 自动转换（如果可行）
-        sed -i 's/\r$//' docker-compose.yaml || true
+        log_warning "检测到 CRLF（Windows 行结束），正在转换为 LF..."
+        tr -d '\r' < docker-compose.yaml > docker-compose.yaml.tmp && mv docker-compose.yaml.tmp docker-compose.yaml
+        log_success "已转换为 LF"
     fi
 
     # 检测制表符（YAML 要求空格缩进）
@@ -175,8 +250,8 @@ lint_compose() {
         exit 1
     fi
 
-    # 使用 docker-compose 做最终校验
-    if ! docker-compose -f docker-compose.yaml config >/dev/null 2>&1; then
+    # 使用 docker-compose 做最终校验（使用 --env-file 确保变量被正确替换）
+    if ! docker-compose --env-file .env config >/dev/null 2>&1; then
         log_error "docker-compose.yaml 校验失败，打印头部以供诊断："
         sed -n '1,20p' docker-compose.yaml | cat -A
         if command -v hexdump >/dev/null 2>&1; then
@@ -206,31 +281,9 @@ update_docker_compose() {
         log_info "已备份原始docker-compose.yaml文件"
     fi
 
-    # 如果已经配置为自定义镜像则退出
-    if grep -q "image: gitea-custom" docker-compose.yaml; then
-        log_info "docker-compose已配置为使用自定义镜像"
-        return 0
-    fi
-
-    if [ -z "${GITEA_VERSION:-}" ]; then
-        log_warning "GITEA_VERSION 未设置，跳过向 docker-compose 自动插入 image: gitea-custom:<version>"
-        return 0
-    fi
-
-    # 插入 image 行（在 container_name 之后）
-    if sed -n '/^  gitea-server:/,/^[^[:space:]]/p' docker-compose.yaml | grep -q 'container_name: gitea-server'; then
-        sed -i '/^  container_name: gitea-server/a\    image: gitea-custom:'"$GITEA_VERSION" docker-compose.yaml
-        log_info "已向 gitea-server 添加 image: gitea-custom:$GITEA_VERSION"
-        # 再次校验
-        if ! docker-compose -f docker-compose.yaml config >/dev/null 2>&1; then
-            log_error "插入 image 后校验失败，已恢复备份"
-            mv docker-compose.yaml.backup docker-compose.yaml
-            exit 1
-        fi
-        log_success "docker-compose配置已更新为使用自定义镜像"
-    else
-        log_warning "未在 gitea-server 块中找到 container_name: gitea-server，跳过自动插入"
-    fi
+    # docker-compose.yaml 现在使用环境变量 ${GITEA_VERSION}，无需修改
+    # 保留此函数以备将来可能的配置更新需求
+    log_info "docker-compose.yaml 已使用环境变量配置镜像版本"
 }
 
 # 步骤3: 准备配置文件
@@ -277,34 +330,57 @@ prepare_configurations() {
         log_warning "$BASE_PATH 不存在，跳过权限设置"
     fi
 
+    # 为 rootless Gitea 设置正确的目录权限
+    if [ -d "$GITEA_DATA_PATH" ] || [ ! -d "$GITEA_CONF_PATH" ]; then
+        log_info "为 rootless Gitea 创建并设置目录权限 (UID:1000, GID:1000)"
+        sudo mkdir -p "$GITEA_DATA_PATH" "$GITEA_DATA_PATH/gitea" "$GITEA_CONF_PATH"
+        sudo chown -R 1000:1000 "$GITEA_DATA_PATH" "$GITEA_CONF_PATH" 2>/dev/null || true
+        sudo chmod -R 755 "$GITEA_DATA_PATH" "$GITEA_CONF_PATH" 2>/dev/null || true
+        log_success "已设置 Gitea 目录权限"
+    fi
+
     # 复制/覆盖配置：将仓库 conf 同步到目标配置目录（直接覆盖，不保留备份）
+    # 注意：对于 Gitea 配置，使用 find -exec cp 而非 rm -rf 以保持正确的属主权限
     if [ -d "conf" ]; then
         sudo mkdir -p "$CONF_BASE_PATH"
-        log_info "正在将仓库 conf 同步到 $CONF_BASE_PATH（直接覆盖目标）"
-        # 无 rsync：清空目标再复制
-        sudo rm -rf "${CONF_BASE_PATH:?}/"*
-        sudo cp -a conf/. "$CONF_BASE_PATH"/ || true
-    fi
+        log_info "正在将仓库 conf 同步到 $CONF_BASE_PATH"
 
-    # 确保 act_runner 的配置被复制到 ACT_CONF_PATH（覆盖/补齐）
-    if [ -d "conf/act_runner" ]; then
-        sudo mkdir -p "$ACT_CONF_PATH"
-        log_info "正在将 conf/act_runner 内容复制到 $ACT_CONF_PATH（覆盖/补齐）"
-        sudo cp -a "conf/act_runner/." "$ACT_CONF_PATH"/ || true
-        log_success "已将 conf/act_runner 复制到 $ACT_CONF_PATH"
-    fi
+        # Gitea 配置目录需要保持 1000:1000 权限
+        if [ -d "conf/gitea" ]; then
+            log_info "同步 Gitea 配置文件..."
 
-    # 处理 nginx.conf 若被误建为目录：直接删除目录并使用仓库中的 nginx.conf 覆盖（不备份）
-    if [ -d "$NGINX_CONF_PATH/nginx.conf" ]; then
-        log_warning "检测到 $NGINX_CONF_PATH/nginx.conf 为目录，执行删除以便覆盖主配置文件（不会备份）"
-        sudo rm -rf "$NGINX_CONF_PATH/nginx.conf" || true
-    fi
+            # 同步 /etc/gitea 配置（app.ini 等）
+            sudo mkdir -p "$GITEA_CONF_PATH"
 
-    # 如果仓库中有示例 nginx.conf，直接覆盖目标 nginx.conf（强制覆盖）
-    if [ -f "conf/nginx/nginx.conf" ]; then
-        sudo mkdir -p "$NGINX_CONF_PATH"
-        sudo cp -f "conf/nginx/nginx.conf" "$NGINX_CONF_PATH/nginx.conf" || true
-        log_success "已将仓库 conf/nginx/nginx.conf 覆盖到 $NGINX_CONF_PATH/nginx.conf"
+            # app.ini 以 conf/gitea/app.ini 为基准进行同步
+            if [ -f "conf/gitea/app.ini" ]; then
+                sudo cp -f "conf/gitea/app.ini" "$GITEA_CONF_PATH/app.ini"
+                sudo chown 1000:1000 "$GITEA_CONF_PATH/app.ini"
+                log_success "  已同步 app.ini 配置"
+            fi
+
+            # 同步 custom 目录到数据目录（模板、静态资源等）
+            if [ -d "conf/gitea/custom" ]; then
+                log_info "  同步 Gitea custom 目录..."
+                # /var/lib/gitea 映射到 GITEA_DATA_PATH，所以 custom 在 GITEA_DATA_PATH/custom
+                sudo mkdir -p "$GITEA_DATA_PATH/custom"
+                sudo cp -a "conf/gitea/custom/." "$GITEA_DATA_PATH/custom/"
+                sudo chown -R 1000:1000 "$GITEA_DATA_PATH/custom"
+                log_success "  已同步 custom 目录 (模板、静态资源等)"
+            fi
+        fi
+
+        # 其他配置目录可以正常覆盖
+        for subdir in act_runner nginx; do
+            if [ -d "conf/$subdir" ]; then
+                log_info "同步 $subdir 配置..."
+                target_dir="$CONF_BASE_PATH/$subdir"
+                sudo mkdir -p "$target_dir"
+                sudo rm -rf "${target_dir:?}/"*
+                sudo cp -a "conf/$subdir/." "$target_dir"/ || true
+            fi
+        done
+        log_success "已同步配置文件到 $CONF_BASE_PATH"
     fi
 
     # # 合并/覆盖后立即校验 nginx 配置，若失败则提示并中止
@@ -337,19 +413,61 @@ prepare_configurations() {
     done
 }
 
+# 检测 Gitea 自定义配置变更
+check_gitea_custom_changes() {
+    local custom_dir="conf/gitea/custom"
+    local target_dir="$GITEA_DATA_PATH/custom"
+    local checksum_file="$BASE_PATH/.gitea_custom_checksum"
+
+    if [ ! -d "$custom_dir" ]; then
+        log_info "未找到 Gitea custom 目录，跳过变更检测"
+        return 0
+    fi
+
+    # 计算源目录校验和
+    local current_checksum=$(find "$custom_dir" -type f -exec sha256sum {} \; 2>/dev/null | sort | sha256sum | awk '{print $1}')
+
+    # 检查是否有变更
+    if [ -f "$checksum_file" ]; then
+        local stored_checksum=$(sudo cat "$checksum_file" 2>/dev/null)
+        if [ "$current_checksum" != "$stored_checksum" ]; then
+            log_warning "检测到 Gitea custom 配置变更"
+            echo "1"  # 返回 1 表示有变更
+            return
+        fi
+    else
+        log_warning "首次部署 Gitea custom 配置"
+        echo "1"  # 首次部署视为变更
+        return
+    fi
+
+    echo "0"  # 无变更
+}
+
+# 更新 Gitea custom 配置校验和
+update_gitea_custom_checksum() {
+    local custom_dir="conf/gitea/custom"
+    local checksum_file="$BASE_PATH/.gitea_custom_checksum"
+
+    if [ -d "$custom_dir" ]; then
+        find "$custom_dir" -type f -exec sha256sum {} \; 2>/dev/null | sort | sha256sum | awk '{print $1}' | sudo tee "$checksum_file" > /dev/null
+        log_info "已更新 Gitea custom 配置校验和"
+    fi
+}
+
 # 步骤4: 运行服务
 run_services() {
     log_info "步骤4: 启动所有服务"
 
     log_info "正在启动服务 (这可能需要一些时间)..."
 
-    # 运行docker-compose
-    if docker-compose up -d; then
+    # 运行docker-compose，明确指定 env-file
+    if docker-compose --env-file .env up -d; then
         log_success "服务启动成功"
 
         # 显示服务状态
         log_info "服务状态:"
-        docker-compose ps
+        docker-compose --env-file .env ps
 
         # 等待服务完全启动
         log_info "等待服务初始化 (15秒)..."
@@ -367,10 +485,10 @@ run_services() {
         echo "  数据库端口:    localhost:$MARIADB_PORT"
         echo ""
         echo "⚙️  管理命令:"
-        echo "  查看日志:      docker-compose logs -f"
-        echo "  停止服务:      docker-compose down"
-        echo "  重启服务:      docker-compose restart"
-        echo "  查看状态:      docker-compose ps"
+        echo "  查看日志:      docker-compose --env-file .env logs -f"
+        echo "  停止服务:      docker-compose --env-file .env down"
+        echo "  重启服务:      docker-compose --env-file .env restart"
+        echo "  查看状态:      docker-compose --env-file .env ps"
         echo ""
         echo "🔧 其他命令:"
         echo "  构建镜像:      $0 build"
@@ -396,6 +514,9 @@ run_services() {
         echo ""
         echo "之后直接使用 git@${DOMAIN:-code.dev.com}:<owner>/<repo>.git 不需要再指定端口。"
         echo "替代方案：可使用 ssh://git@<host>:<port>/owner/repo.git 或 GIT_SSH_COMMAND='ssh -p <port>' 来临时指定端口。"
+
+        # 更新 Gitea custom 配置校验和
+        update_gitea_custom_checksum
     else
         log_error "服务启动失败"
         # 检查常见端口冲突（例如宿主 22 被占用）
@@ -410,7 +531,7 @@ run_services() {
                 log_info "请检查 .env 中 NGINX_SSH_PORT/ GITEA_SSH_PORT 是否冲突，或将 NGINX_SSH_PORT 改为其他端口（例如 2222）"
             fi
         fi
-        log_info "查看详细日志: docker-compose logs"
+        log_info "查看详细日志: docker-compose --env-file .env logs"
         exit 1
     fi
 }
@@ -585,48 +706,67 @@ main() {
     log_success "Gitea CI/CD环境部署完成！"
 }
 
-# 根据参数执行
-case "${1:-}" in
-    build)
-        build_only
-        ;;
-    run)
-        run_only
-        ;;
-    # validate)
-    #     load_env
-    #     init_logging
-    #     validate_all
-    #     ;;
-    doctor)
-        load_env
-        init_logging
-        doctor
-        ;;
-    # fix-mariadb)
-    #     load_env
-    #     init_logging
-    #     fix_mariadb_perms || exit 1
-    #     ;;
-    clean)
-        cleanup
-        ;;
-    status)
-        docker-compose ps
-        ;;
-    logs)
-        docker-compose logs -f
-        ;;
-    help|--help|-h)
-        show_help
-        ;;
-    "")
-        main
-        ;;
-    *)
-        log_error "未知选项: $1"
-        show_help
-        exit 1
-        ;;
-esac
+# 跳过 main 函数如果设置了 SKIP_MAIN 变量
+if [ "${SKIP_MAIN:-}" != "1" ]; then
+    # 根据参数执行
+    case "${1:-}" in
+        build)
+            build_only
+            ;;
+        run)
+            run_only
+            ;;
+        update-gitea-custom)
+            load_env
+            init_logging
+            log_info "更新 Gitea 自定义配置..."
+            if [ -d "conf/gitea/custom" ]; then
+                sudo mkdir -p "$GITEA_DATA_PATH/custom"
+                sudo cp -a "conf/gitea/custom/." "$GITEA_DATA_PATH/custom/"
+                sudo chown -R 1000:1000 "$GITEA_DATA_PATH/custom"
+                update_gitea_custom_checksum
+                docker-compose --env-file .env restart gitea-server
+                log_success "Gitea 自定义配置更新完成！"
+            else
+                log_error "未找到 conf/gitea/custom 目录"
+                exit 1
+            fi
+            ;;
+        # validate)
+        #     load_env
+        #     init_logging
+        #     validate_all
+        #     ;;
+        doctor)
+            load_env
+            init_logging
+            doctor
+            ;;
+        # fix-mariadb)
+        #     load_env
+        #     init_logging
+        #     fix_mariadb_perms || exit 1
+        #     ;;
+        clean)
+            cleanup
+            ;;
+        status)
+            docker-compose ps
+            ;;
+        logs)
+            docker-compose logs -f
+            ;;
+        help|--help|-h)
+            show_help
+            ;;
+        "")
+            main
+            ;;
+        *)
+            log_error "未知选项: $1"
+            show_help
+            exit 1
+            ;;
+    esac
+fi
 
